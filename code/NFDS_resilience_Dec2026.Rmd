@@ -1,0 +1,1500 @@
+---
+title: "Resilience after vaccination identifies a consistent signal of negative frequency-dependent selection across populations of Streptococcus pneumoniae"
+output:
+  pdf_document:
+    toc: yes
+    toc_depth: 3
+  word_document:
+    toc: yes
+    toc_depth: '3'
+  html_document:
+    code_folding: show
+    df_print: paged
+    highlight: tango
+    number_sections: no
+    toc: yes
+    toc_depth: 4
+    toc_float:
+      collapsed: yes
+      smooth_scroll: yes
+---
+
+```{css echo=FALSE,purl=FALSE}
+hr {
+  border-width: 3px;
+  border-color: #00274c;
+}
+h2 {
+  color: #00274c;
+}
+h4 {
+  font-style: italic;
+}
+blockquote {
+  background-color: #ffeca3;
+    border-style: solid;
+  border-width: 2px;
+  border-color: #00274c;
+    padding: 1em;
+}
+```
+-------------------------------
+
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(quadprog)
+library(cowplot)
+knitr::opts_chunk$set(echo = TRUE, warning=FALSE, message=FALSE)
+```
+
+
+# 0. Define functions
+```{r}
+#### Quadratic Programming function ####
+## M is a matrix with rows = COGs and columns = SCs
+## E is a matrix with rows = COGs and columns = 1
+QP <- function(M, E){ 
+  #### check correct order ####
+  x1 <- rownames(M)
+  x2 <- rownames(E)
+  test <- identical(x1,x2)
+  if(test == FALSE) {
+    "wrong order for QP/n"
+    return(NULL)
+  }
+
+  rinv <- solve(chol(t(M) %*% M)) # M to be minimized in quad. function
+  C <- cbind(rep(1,ncol(M)), diag(ncol(M))) # Constraints to minimize the quad. function 
+  b <- c(1,rep(0,ncol(M)))
+  d <- t(E) %*% M  # Vector in the quadratic function to be minimized
+  output <- solve.QP(Dmat = rinv, factorized = TRUE, dvec = d, 
+                     Amat = C, bvec = b, meq = 1)$solution
+  output <- round(output, digits = 5)
+  return(output)
+}
+
+#### Quadratic Programming function for a subset of COGs ####
+## M is a matrix with rows = COGs and columns = SCs (original matrix)
+## E is a matrix with rows = COGs and columns = 1
+## S is a vector with the names of the COGs subset
+
+subsetQP <- function(M, E, S){
+  output <- QP(M[S, , drop = FALSE], E[S, , drop = FALSE])
+  return(output)
+}
+
+#### Plot QP prediction outcome ####
+plotPred <- function(df, Title, legend = "none", epoch = "E3"){
+  SSE <- round(sum((df$SC_pred-df$SC_obs)^2), digits = 4)
+  
+  plot <- df %>% ggplot(aes(x=SC_pred, y=SC_obs)) + 
+    geom_smooth(method='lm', formula=y~x, alpha=0.3, lwd=.6, 
+                fullrange=T, linetype="blank", show.legend=F) +
+    geom_point(aes(colour=vaccine), size=3, alpha = 0.9) + 
+    annotate("segment", x=0,xend=1.55,y=0,yend=1.55, 
+             color="black",alpha=.7,lwd=0.5,lty=3) +  
+    annotate("text", x = 0.03, y = 0.165, size = 3.5, 
+             label = sprintf("SSE = %.4f", SSE)) + 
+    theme_classic() + ggtitle(Title) +
+    scale_x_continuous(paste("Predicted", epoch, "GPSC frequency"), 
+                       breaks = seq(0,0.16,0.04))+
+    scale_y_continuous(paste("Observed", epoch, "GPSC frequency"), 
+                       breaks = seq(0,0.16,0.04)) +
+    coord_fixed(ratio = 1, xlim=c(0,0.17), ylim=c(0,0.17)) + 
+    scale_colour_manual(name = "Vaccine type",
+              labels = c("NVT", "VT", "Mixed"),
+              breaks=c("NVT","VT","mixed"),
+              values = c("#004488","#CC3311","#DDAA33")) + # #BB5566
+    theme(plot.title=element_text(size=13, face="bold", hjust = 0.5),
+          axis.text = element_text(size = 10, color = "black"),
+          axis.title = element_text(size = 11, color = "black"),)
+          
+  if(legend == "none"){
+    plot <- plot + theme(legend.position = "none") 
+  } else{
+    plot <- plot + 
+      guides(colour = guide_legend(override.aes = list(size = 2))) +
+      theme(axis.text = element_text(size = 10, color = "black"),
+            axis.title = element_text(size = 11, color = "black"),
+            legend.position = c(1,0.01),
+            legend.justification = c(1,0.01),
+            legend.text = element_text(size = 9),
+            legend.title = element_text(size = 10),
+            legend.key.size = unit(0.25, "cm"),
+            legend.key = element_rect(color = NA, fill = NA),
+            legend.background = element_rect(fill = NA, 
+                        colour = "gray90", linewidth = 0.6))    
+  }
+  
+  return(plot)
+}
+
+#### bootstrap SSE generator ####
+bootstrap_SSE <- function(M, E, obs, cont, n_boot = 1000) {
+  genes_all <- rownames(E)
+  map_dfr(cont, function(i) {
+    SSE <- replicate(n_boot, {
+      genes <- sample(genes_all, i)
+      pred  <- QP(M[genes, , drop = FALSE], E[genes, , drop = FALSE])
+      round(sum((pred - obs)^2), digits = 4)
+    })
+    tibble(n = i, SSE025 = quantile(SSE, 0.025), 
+           SSE50 = quantile(SSE, 0.50), 
+           SSE975 = quantile(SSE, 0.975), 
+           count = length(SSE))
+  })
+}
+
+#### Plot SSE vs number of COGs for each ranking estimate ####
+## df_SSEs: one row per n, with SSE02.5, SSE50, SSE97.5 (random bootstrap)
+##          and one SSE column per ranking estimate
+## estimates: named vector, column name = label shown in the legend
+plotSSE <- function(df_SSEs, Title,
+                    estimates = c(ranked_r2_3_SSE = "R[2 %->% 3]",
+                                   ranked_ri_2_SSE = "R[i %->% 2]",
+                                   ranked_ri_3_SSE = "R[i %->% 3]")){
+  colours <- c("Random" = "gray50", "R[2 %->% 3]" = "#44AA99", 
+               "R[i %->% 2]" = "#CC6677", "R[i %->% 3]" = "#882255")
+  
+  # one row per n and ranking estimate
+  ranked_SSEs <- df_SSEs %>% 
+    select(n, all_of(names(estimates))) %>% 
+    pivot_longer(-n, values_to = "SSE") %>% 
+    mutate(name = recode(name, !!!estimates))
+  
+  # number of COGs with the lowest SSE for each estimate
+  min_SSEs <- ranked_SSEs %>% group_by(name) %>% 
+    slice_min(SSE, n = 1, with_ties = FALSE) %>% ungroup()
+  
+  plot <- ggplot() + 
+    geom_ribbon(data = df_SSEs, aes(x = n, ymin = SSE025, ymax = SSE975),
+                fill = "gray90") + theme_classic() + 
+    geom_line(data = df_SSEs, aes(x = n, y = SSE50, color = "Random"), 
+              linewidth = 1) + 
+    geom_line(data = ranked_SSEs, aes(x = n, y = SSE, color = name), 
+              linewidth = 1) + 
+    geom_point(data = min_SSEs, aes(x = n, y = 0.0005, col = name), 
+               shape = "*", size = 8, show.legend = F) +
+    labs(x = "Number of COGs used for prediction",
+         y = "Sum of squared errors", title = Title) +
+    scale_color_manual(name = "COG ranking estimates",
+              breaks = c("Random", unname(estimates)),
+              labels = parse(text = c("'Random'", unname(estimates))),
+                       values = colours) +
+    scale_x_continuous(breaks = seq(0, 1600, 200)) + 
+    theme(axis.title = element_text(size = 12, colour = "black"),
+          axis.text = element_text(size = 10, colour = "black"),
+          legend.justification = c(1, 1), 
+          legend.position = c(0.95, 0.95),
+          legend.title = element_blank(),
+          legend.text = element_text(size = 10),
+          legend.key.size = unit(0.3, "cm"),
+          legend.key.spacing.y = unit(2, "pt"),
+          legend.key = element_rect(color = NA, fill = NA),
+          plot.title = element_text(size = 13, face = "bold"),
+          legend.background = element_rect(fill = NA, colour = "gray90",
+                linewidth = 0.6))
+  return(plot)
+}
+
+below_null <- function(df_SSEs, pop) {
+  df_SSEs %>%
+    pivot_longer(starts_with("ranked_"), names_to = "ranking", values_to = "SSE") %>%
+    mutate(ranking = recode(ranking,
+                            ranked_r2_3_SSE = "r2_3",
+                            ranked_ri_2_SSE  = "ri_2",
+                            ranked_ri_3_SSE  = "ri_3")) %>%
+    filter(!is.na(SSE)) %>%
+    group_by(ranking) %>%
+    summarise(n_sizes = n(),
+              n_below = sum(SSE < SSE025),
+              pct_below = round(100 * n_below / n_sizes, 1),
+              n_range_below = paste(range(n[SSE < SSE025]), collapse = "–"),
+              .groups = "drop") %>%
+    mutate(population = pop, .before = 1)
+}
+
+null_overlap <- function(set, n1, n2, perm = 10000) {
+  out <- NULL
+  for (i in seq_len(perm)) {
+    out[i] <- length(intersect(sample(set, n1), sample(set, n2)))
+  }
+  out
+}
+```
+
+
+# 1. Data
+
+```{r}
+PCV7_VTs <- c("4", "6A", "6B", "6E", "9V", "14", "18C", "19F", "23F")
+
+pan_acc <- read_csv("acc_pres_abs_MMN_1603.csv") %>%
+  filter(!is.na(GPSC)) %>% as_tibble() %>% 
+  mutate(GPSC = parse_number(GPSC))
+
+#### Southwest US ####
+southwest_pan_acc <- pan_acc %>% 
+  filter(Dataset=="Navajo") %>% type_convert() %>% 
+  mutate(epoch=case_when(
+    between(year, 1998, 2001) ~ "E1",
+    between(year, 2006, 2008) ~ "E2",
+    between(year, 2010, 2012) ~ "E3"),
+    PCV7 = if_else(serotype %in% PCV7_VTs, "VT", "NVT")) %>%
+  relocate(epoch, .after=year) %>% relocate(PCV7, .after=Accession)
+
+#### Mass ####
+mass_pan_acc <- pan_acc %>% 
+  filter(Dataset=="MA") %>% type_convert() %>%
+  mutate(epoch=case_when(
+    year == 2001 ~ "E1",
+    between(year, 2007, 2009) ~ "E2",
+    year == 2011 ~ "E3"),
+    PCV7 = if_else(serotype %in% PCV7_VTs, "VT", "NVT")) %>%
+  relocate(epoch, .after=year) %>% relocate(PCV7, .after=Accession)
+```
+
+
+# 2. COG frequencies
+
+```{r}
+
+#### Southwest US ####
+sw_COGfreq <- southwest_pan_acc %>% filter(!is.na(epoch)) %>%
+  pivot_longer(!Dataset:GPSC, names_to = "gene") %>%
+  group_by(gene) %>%
+  summarise(E1_observed = mean(value[epoch == "E1"]),
+            E2_observed = mean(value[epoch == "E2"]),
+            E3_observed = mean(value[epoch == "E3"]),
+            E1_NVT_only = mean(value[epoch == "E1" & PCV7 == "NVT"])) %>%
+  filter(E1_observed >= 0.05, E1_observed <= 0.95,
+         E1_NVT_only > 0, E1_NVT_only < 1)
+
+
+#### Mass ####
+ma_COGfreq <- mass_pan_acc %>% filter(!is.na(epoch)) %>%
+  pivot_longer(!Dataset:GPSC, names_to = "gene") %>%
+  group_by(gene) %>%
+  summarise(E1_observed = mean(value[epoch == "E1"]),
+            E2_observed = mean(value[epoch == "E2"]),
+            E3_observed = mean(value[epoch == "E3"]),
+            E1_NVT_only = mean(value[epoch == "E1" & PCV7 == "NVT"])) %>%
+  filter(E1_observed >= 0.05, E1_observed <= 0.95,
+         E1_NVT_only > 0, E1_NVT_only < 1)
+
+
+#### Keep COGs that are present at 5-95% in both populations ####
+
+shared_cogs <- intersect(sw_COGfreq$gene, ma_COGfreq$gene)
+sw_COGfreq <- sw_COGfreq %>% filter(gene %in% shared_cogs)
+ma_COGfreq <- ma_COGfreq %>% filter(gene %in% shared_cogs)
+
+#### COG frequencies at E1 ####
+
+sw_e1 <- sw_COGfreq %>% select(gene, E1_observed) %>% 
+  column_to_rownames("gene") %>% as.matrix()
+
+ma_e1 <- ma_COGfreq %>% select(gene, E1_observed) %>% 
+  column_to_rownames("gene") %>% as.matrix()
+
+e1_COGs_sw_ma <- tibble(gene = rownames(sw_e1), 
+                        SW = as.numeric(sw_e1[, 1])) %>%
+  inner_join(tibble(gene = rownames(ma_e1), 
+          MA = as.numeric(ma_e1[, 1])), by = "gene")
+
+fit <- lm(MA ~ SW, data = e1_COGs_sw_ma)
+stat_label <- sprintf("SSE = %.3f\nRMSE = %.3f\nAdj. R2 = %.3f",
+                      sum(resid(fit)^2), sqrt(mean(resid(fit)^2)),
+                      summary(fit)$adj.r.squared)
+
+plotCOGsE1 <- e1_COGs_sw_ma %>% ggplot(aes(x = SW, y = MA)) +
+  geom_point(size = 1, alpha = 0.2) +
+  annotate("text", x = 0, y = 0.999, label = stat_label,
+           hjust = 0, vjust = 1, size = 3, lineheight = 1.2) +
+  theme_classic() + annotate("segment", x=0,xend=1,
+            y=0,yend=1, color="red3",alpha=.7,lwd=0.75, lty=1) + 
+    coord_fixed(ratio = 1, xlim=c(0,1), ylim=c(0,1)) + 
+  xlab("Southwest US E1 COG frequency") + 
+  ylab("Massachusetts E1 COG frequency")
+
+plotCOGsE1
+```
+
+# 3. GPSCs
+
+```{r}
+#### Southwest US ####
+# GPSCs with > 5 isolates across all southwest epochs
+southwest_bigGPSCs <- southwest_pan_acc %>% 
+  count(GPSC, name = "total_count") %>%
+  filter(total_count > 5)
+
+# GPSC-level vaccine type
+southwest_GPSC_vaccineT <- southwest_pan_acc %>% count(GPSC, PCV7) %>%
+  pivot_wider(names_from = PCV7, values_from = n, values_fill = 0) %>%
+  mutate(vaccine = case_when(NVT == 0 ~ "VT",
+        VT  == 0 ~ "NVT", TRUE ~ "mixed")) %>%
+  select(GPSC, vaccine)
+
+# Observed E3 frequency of each GPSC split by VT/NVT (big GPSCs only)
+e3_obs_bigGPSCs <- southwest_pan_acc %>%
+  filter(epoch == "E3", GPSC %in% southwest_bigGPSCs$GPSC) %>%
+  count(GPSC, name = "E3_count") %>%
+  mutate(SC_obs = E3_count / sum(E3_count)) %>%
+  left_join(southwest_GPSC_vaccineT, by = "GPSC")
+
+sw_GPSC_VT_COG_E3 <- southwest_pan_acc %>%
+  filter(epoch == "E3", GPSC %in% southwest_bigGPSCs$GPSC) %>%
+  left_join(southwest_GPSC_vaccineT, by = "GPSC") %>%
+  relocate(vaccine, .after = GPSC) %>%
+  unite("split_GPSC", GPSC, vaccine, sep = "-") %>%
+  select(!Dataset:epoch) %>%
+  pivot_longer(!split_GPSC, names_to = "gene", values_to = "frequency") %>%
+  group_by(split_GPSC, gene) %>%
+  summarize_at(vars(frequency), mean) %>% arrange(gene) %>%
+  pivot_wider(id_cols = split_GPSC, names_from = gene, values_from = frequency)
+
+# Observed E1 frequency of each big GPSC
+sw_e1_obs_bigGPSCs <- southwest_pan_acc %>%
+  filter(epoch == "E1", GPSC %in% southwest_bigGPSCs$GPSC) %>%
+  count(GPSC, name = "E1_count") %>%
+  mutate(SC_obs = E1_count / sum(E1_count)) %>%
+  left_join(southwest_GPSC_vaccineT, by = "GPSC")
+
+# COG profile of each big GPSC from its E1 isolates
+sw_GPSC_VT_COG_E1 <- southwest_pan_acc %>%
+  filter(epoch == "E1", GPSC %in% southwest_bigGPSCs$GPSC) %>%
+  left_join(southwest_GPSC_vaccineT, by = "GPSC") %>%
+  relocate(vaccine, .after = GPSC) %>%
+  unite("split_GPSC", GPSC, vaccine, sep = "-") %>%
+  select(!Dataset:epoch) %>%
+  pivot_longer(!split_GPSC, names_to = "gene", values_to = "frequency") %>%
+  group_by(split_GPSC, gene) %>%
+  summarize_at(vars(frequency), mean) %>% arrange(gene) %>%
+  pivot_wider(id_cols = split_GPSC, names_from = gene, values_from = frequency)
+
+sw_GPSC_VT_allCOG_E1_m <- sw_GPSC_VT_COG_E1 %>% 
+  separate(split_GPSC, c("GPSC", "vaccine"), sep = "-") %>% 
+  type_convert() %>% arrange(GPSC) %>% 
+  select(-vaccine) %>% column_to_rownames(var = "GPSC") %>% 
+  as.matrix() %>% t()
+
+sw_GPSC_VT_allCOG_E1_m <- sw_GPSC_VT_allCOG_E1_m[rownames(sw_e1), , drop = FALSE]
+
+
+#### Mass ####
+# GPSCs with > 5 isolates across all MA isolates
+ma_bigGPSCs <- mass_pan_acc %>% 
+  count(GPSC, name = "total_count") %>%
+  filter(total_count > 5)
+
+# GPSC-level vaccine type
+ma_GPSC_vaccineT <- mass_pan_acc %>% count(GPSC, PCV7) %>%
+  pivot_wider(names_from = PCV7, values_from = n, values_fill = 0) %>%
+  mutate(vaccine = case_when(NVT == 0 ~ "VT",
+        VT  == 0 ~ "NVT", TRUE ~ "mixed")) %>%
+  select(GPSC, vaccine)
+
+# Observed E3 frequency of each big GPSC in MA
+ma_e3_obs_bigGPSCs <- mass_pan_acc %>%
+  filter(epoch == "E3", GPSC %in% ma_bigGPSCs$GPSC) %>%
+  count(GPSC, name = "E3_count") %>%
+  mutate(SC_obs = E3_count / sum(E3_count)) %>%
+  left_join(ma_GPSC_vaccineT, by = "GPSC")
+
+ma_GPSC_VT_COG_E3 <- mass_pan_acc %>%
+  filter(epoch == "E3", GPSC %in% ma_bigGPSCs$GPSC) %>%
+  left_join(ma_GPSC_vaccineT, by = "GPSC") %>%
+  relocate(vaccine, .after = GPSC) %>%
+  unite("split_GPSC", GPSC, vaccine, sep = "-") %>%
+  select(!Dataset:epoch) %>%
+  pivot_longer(!split_GPSC, names_to = "gene", values_to = "frequency") %>%
+  group_by(split_GPSC, gene) %>%
+  summarize_at(vars(frequency), mean) %>% arrange(gene) %>%
+  pivot_wider(id_cols = split_GPSC, names_from = gene, values_from = frequency)
+
+# Observed E1 frequency of each big GPSC in MA
+ma_e1_obs_bigGPSCs <- mass_pan_acc %>%
+  filter(epoch == "E1", GPSC %in% ma_bigGPSCs$GPSC) %>%
+  count(GPSC, name = "E1_count") %>%
+  mutate(SC_obs = E1_count / sum(E1_count)) %>%
+  left_join(ma_GPSC_vaccineT, by = "GPSC")
+
+# COG profile of each big GPSC from its E1 isolates
+ma_GPSC_VT_COG_E1 <- mass_pan_acc %>%
+  filter(epoch == "E1", GPSC %in% ma_bigGPSCs$GPSC) %>%
+  left_join(ma_GPSC_vaccineT, by = "GPSC") %>%
+  relocate(vaccine, .after = GPSC) %>%
+  unite("split_GPSC", GPSC, vaccine, sep = "-") %>%
+  select(!Dataset:epoch) %>%
+  pivot_longer(!split_GPSC, names_to = "gene", values_to = "frequency") %>%
+  group_by(split_GPSC, gene) %>%
+  summarize_at(vars(frequency), mean) %>% arrange(gene) %>%
+  pivot_wider(id_cols = split_GPSC, names_from = gene, values_from = frequency)
+
+ma_GPSC_VT_allCOG_E1_m <- ma_GPSC_VT_COG_E1 %>% 
+  separate(split_GPSC, c("GPSC", "vaccine"), sep = "-") %>% 
+  type_convert() %>% arrange(GPSC) %>% 
+  select(-vaccine) %>% column_to_rownames(var = "GPSC") %>% 
+  as.matrix() %>% t()
+
+ma_GPSC_VT_allCOG_E1_m <- ma_GPSC_VT_allCOG_E1_m[rownames(ma_e1), , drop = FALSE]
+
+bigGPSCs_sw_ma <- rbind(sw_e1_obs_bigGPSCs %>% mutate(Pop = "SW"),
+                        ma_e1_obs_bigGPSCs %>% mutate(Pop = "MA")) %>%
+  pivot_wider(id_cols = GPSC, names_from = Pop, values_from = SC_obs,
+              values_fill = 0)
+
+fit <- lm(MA ~ SW, data = bigGPSCs_sw_ma)
+
+stat_label <- sprintf("SSE = %.3f\nRMSE = %.3f\nAdj. R2 = %.3f",
+                      sum(residuals(fit)^2),
+                      sqrt(mean(residuals(fit)^2)),
+                      summary(fit)$adj.r.squared)
+
+plotGPSCsE1 <- bigGPSCs_sw_ma %>% ggplot(aes(x = SW, y = MA)) +
+  geom_point(size = 3, alpha = 0.5) +
+  annotate("text", x = 0, y = 0.165, label = stat_label,
+           hjust = 0, vjust = 1, size = 3, lineheight = 1.2) +
+  theme_classic() + annotate("segment", x=0,xend=1,
+            y=0,yend=1, color="red3",alpha=.7,lwd=0.75, lty=1) + 
+    coord_fixed(ratio = 1, xlim=c(0,0.17), ylim=c(0,0.17)) + 
+  xlab("Southwest US E1 GPSC frequency") + 
+  ylab("Massachusetts E1 GPSC frequency")
+
+ggsave(filename = "FigS1_GPSCs_COGs.png", 
+       plot = plot_grid(plotGPSCsE1, plotCOGsE1, labels = "AUTO"),
+       width = 7, height = 3.5)
+```
+
+
+# 4. Prediction within Southwest US
+
+## 4.1 All COGs
+
+```{r}
+sw_GPSC_VT_allCOG_E3 <- sw_GPSC_VT_COG_E3 %>% 
+  separate(split_GPSC, c("GPSC", "vaccine"), sep="-") %>% 
+  type_convert() %>% arrange(GPSC)
+
+# rows=COGs, cols=SCs
+sw_GPSC_VT_allCOG_E3_m <- as.matrix(t(sw_GPSC_VT_allCOG_E3 %>% 
+  select(-vaccine) %>% column_to_rownames(var="GPSC")))
+
+sw_GPSC_VT_allCOG_E3_m <- sw_GPSC_VT_allCOG_E3_m[rownames(sw_e1), , drop = FALSE]
+
+# do the QP
+sw_pred_GPSC_VT_allCOG_E3 <- QP(sw_GPSC_VT_allCOG_E3_m, sw_e1)
+
+e3_obs_bigGPSCs <- e3_obs_bigGPSCs %>%
+  mutate(SC_pred = sw_pred_GPSC_VT_allCOG_E3)
+
+SSE <- round(sum((e3_obs_bigGPSCs$SC_pred-e3_obs_bigGPSCs$SC_obs)^2), digits = 4)
+```
+
+
+## 4.2 Reduced COGs: Resilience E2 to E3
+
+```{r}
+# logit transform COG frequencies
+sw_COGfreq_logit <- sw_COGfreq %>% 
+  mutate(across(E1_observed:E1_NVT_only, qlogis))
+
+sw_r2_3_COGs <- sw_COGfreq_logit %>% 
+  mutate(E2r_E3r_diff = abs(E1_observed - E2_observed) - 
+           abs(E1_observed - E3_observed)) %>% 
+  select(gene, E2r_E3r_diff)
+
+ranked_r2_3_COGs <- sw_r2_3_COGs %>% 
+  arrange(desc(E2r_E3r_diff))
+
+sw_n_COGs_r2_3 <- nrow(ranked_r2_3_COGs)
+sw_cont_r2_3   <- seq(from = 70, to = sw_n_COGs_r2_3, by = 1)
+ranked_r2_3_SSEs <- tibble(NULL)
+
+for(i in sw_cont_r2_3){
+  e3_pred_r2_3 <- subsetQP(sw_GPSC_VT_allCOG_E3_m, sw_e1,
+                                 ranked_r2_3_COGs$gene[1:i])
+  ranked_r2_3_SSEs <- ranked_r2_3_SSEs %>% 
+    bind_rows(tibble(n = i, 
+        SSE = round(sum((e3_pred_r2_3 - e3_obs_bigGPSCs$SC_obs)^2), 
+                    digits = 4)))
+}
+
+# best solution: number of top COGs with the lowest SSE
+r2_3_best_nCOGs_idx <- ranked_r2_3_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+
+r2_3_best_solution_COGs <- ranked_r2_3_COGs %>% 
+  slice_head(n = r2_3_best_nCOGs_idx) %>% pull(gene)
+
+# QP with the best COG set
+e3_pred_SCs_best_r2_3_results <- e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(sw_GPSC_VT_allCOG_E3_m, sw_e1,
+                            r2_3_best_solution_COGs))
+
+write_csv(tibble(COG=r2_3_best_solution_COGs), "SW_r2_3_best_solution.csv")
+```
+
+
+## 4.3 Reduced COGs: Resilience impact to E2 and impact to E3
+
+```{r}
+sw_resilience_residuals <- sw_COGfreq_logit %>% 
+  mutate(E2_vs_E1NVT = abs(E1_observed - E1_NVT_only) - 
+           abs(E1_observed - E2_observed),
+         E3_vs_E1NVT = abs(E1_observed - E1_NVT_only) - 
+           abs(E1_observed - E3_observed)) %>% 
+  select(gene, E2_vs_E1NVT, E3_vs_E1NVT)
+
+ranked_ri_2_COGs <- sw_resilience_residuals %>% arrange(desc(E2_vs_E1NVT))
+ranked_ri_3_COGs <- sw_resilience_residuals %>% arrange(desc(E3_vs_E1NVT))
+
+# SSE using the top i COGs of each ranking
+sw_n_COGs_resil <- nrow(sw_resilience_residuals)
+sw_cont_resil   <- seq(from = 70, to = sw_n_COGs_resil, by = 1)
+
+
+ranked_ri_3_SSEs <- tibble(NULL)
+ranked_ri_2_SSEs <- tibble(NULL)
+for(i in sw_cont_resil){
+  e3_pred_E2 <- subsetQP(sw_GPSC_VT_allCOG_E3_m, sw_e1,
+                         ranked_ri_2_COGs$gene[1:i])
+  e3_pred_E3 <- subsetQP(sw_GPSC_VT_allCOG_E3_m, sw_e1, 
+                         ranked_ri_3_COGs$gene[1:i])
+  
+  ranked_ri_3_SSEs <- ranked_ri_3_SSEs %>% 
+    bind_rows(tibble(n = i, 
+        SSE = round(sum((e3_pred_E3 - e3_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+  ranked_ri_2_SSEs <- ranked_ri_2_SSEs %>% 
+    bind_rows(tibble(n = i, 
+        SSE = round(sum((e3_pred_E2 - e3_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+}
+
+# best solutions: number of top COGs with the lowest SSE
+E2_best_nCOGs_idx <- ranked_ri_2_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+E3_best_nCOGs_idx <- ranked_ri_3_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+
+E2_best_solution_COGs <- ranked_ri_2_COGs %>% 
+  slice_head(n = E2_best_nCOGs_idx) %>% pull(gene)
+E3_best_solution_COGs <- ranked_ri_3_COGs %>% 
+  slice_head(n = E3_best_nCOGs_idx) %>% pull(gene)
+
+# QP with the best COG sets
+e3_pred_SCs_bestE2resil_results <- e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(sw_GPSC_VT_allCOG_E3_m, 
+                            sw_e1, E2_best_solution_COGs))
+e3_pred_SCs_bestE3resil_results <- e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(sw_GPSC_VT_allCOG_E3_m, 
+                            sw_e1, E3_best_solution_COGs))
+
+write_csv(tibble(COG=E2_best_solution_COGs), "SW_ri_2_best_solution.csv")
+write_csv(tibble(COG=E3_best_solution_COGs), "SW_ri_3_best_solution.csv")
+```
+
+
+## 4.4 Bootstrapping
+
+```{r}
+sw_cont_boot <- seq(from = 70, to = nrow(sw_e1), by = 1)
+
+sw_bootstrap_by1 <- bootstrap_SSE(sw_GPSC_VT_allCOG_E3_m, sw_e1,
+                                  e3_obs_bigGPSCs$SC_obs, sw_cont_boot)
+```
+
+## 4.5 Plots
+
+```{r}
+sw_SSEs <- sw_bootstrap_by1 %>%
+  left_join(ranked_r2_3_SSEs %>% 
+              rename(ranked_r2_3_SSE = SSE), by = "n") %>% 
+  left_join(ranked_ri_2_SSEs %>% 
+              rename(ranked_ri_2_SSE = SSE), by = "n") %>%
+  left_join(ranked_ri_3_SSEs %>% 
+              rename(ranked_ri_3_SSE = SSE), by = "n")
+
+sw_figureA <- plotSSE(sw_SSEs, "Ranking scenarios: Southwest US (SW)",
+                  estimates = c(ranked_r2_3_SSE = "R[2 %->% 3]",
+                      ranked_ri_2_SSE = "R[i %->% 2]",
+                      ranked_ri_3_SSE = "R[i %->% 3]"))
+
+sw_figureB <- plotPred(e3_obs_bigGPSCs, "All COGs")
+
+sw_figureC <- plotPred(e3_pred_SCs_best_r2_3_results, 
+                     bquote(bold(R)[2 %->% 3] ~ 
+                        bold(.(paste("COGs: top", r2_3_best_nCOGs_idx)))))
+
+sw_figureD <- plotPred(e3_pred_SCs_bestE2resil_results, 
+                     bquote(bold(R)[i %->% 2] ~ 
+                        bold(.(paste("COGs: top", E2_best_nCOGs_idx)))))
+
+sw_figureE <- plotPred(e3_pred_SCs_bestE3resil_results, 
+                     bquote(bold(R)[i %->% 3] ~ 
+                        bold(.(paste("COGs: top", E3_best_nCOGs_idx)))),
+                     legend = "yes")
+
+sw_figureAB <- plot_grid(sw_figureA, sw_figureB, nrow = 1, rel_widths = c(2,1),
+                       labels = "AUTO", label_x = c(0.025, 0.05))
+sw_figureCE <- plot_grid(sw_figureC, sw_figureD, sw_figureE, nrow = 1,
+                       labels = c("C","D","E"), label_x = 0.05)
+
+sw_figure <- plot_grid(sw_figureA, sw_figureB, sw_figureC, sw_figureD,
+                  sw_figureE, nrow = 1, rel_widths = c(1.35,1,1,1,1),
+                  labels = "AUTO", label_x = c(0.025, 0.05, 0.05, 0.05, 0.05))
+
+sw_best_SSEs <- sw_SSEs %>% pivot_longer(starts_with("ranked_"), 
+                  names_to = "ranking", values_to = "SSE") %>%
+  mutate(ranking = recode(ranking, ranked_r2_3_SSE = "r2_3",
+                          ranked_ri_2_SSE  = "ri_2",
+                          ranked_ri_3_SSE  = "ri_3")) %>%
+  group_by(ranking) %>% slice_min(SSE, n = 1, with_ties = FALSE) %>%
+  ungroup() %>% arrange(SSE) %>% select(ranking, n, SSE, SSE025, SSE50, SSE975)
+sw_best_SSEs
+```
+
+# 5. Prediction within Mass 
+
+## 5.1 All COGs
+
+```{r}
+ma_GPSC_VT_allCOG_E3 <- ma_GPSC_VT_COG_E3 %>% 
+  separate(split_GPSC, c("GPSC", "vaccine"), sep="-") %>% 
+  type_convert() %>% arrange(GPSC)
+
+# rows=COGs, cols=SCs
+ma_GPSC_VT_allCOG_E3_m <- as.matrix(t(ma_GPSC_VT_allCOG_E3 %>% 
+  select(-vaccine) %>% column_to_rownames(var="GPSC")))
+
+ma_GPSC_VT_allCOG_E3_m <- ma_GPSC_VT_allCOG_E3_m[rownames(ma_e1), , drop = FALSE]
+
+ma_pred_GPSC_VT_allCOG_E3 <- QP(ma_GPSC_VT_allCOG_E3_m, ma_e1)
+
+ma_e3_obs_bigGPSCs <- ma_e3_obs_bigGPSCs %>%
+  mutate(SC_pred = ma_pred_GPSC_VT_allCOG_E3)
+```
+
+## 5.2 Reduced COGs: Resilience E2 to E3
+```{r}
+ma_COGfreq_logit <- ma_COGfreq %>% 
+  mutate(across(E1_observed:E1_NVT_only, qlogis))
+
+# r2_3: how much closer to E1 a COG is at E3 than at E2
+ma_r2_3_COGs <- ma_COGfreq_logit %>% 
+  mutate(E2r_E3r_diff = abs(E1_observed - E2_observed) - 
+           abs(E1_observed - E3_observed)) %>% 
+  select(gene, E2r_E3r_diff)
+
+# rank COGs from biggest to smallest r2_3
+ma_ranked_r2_3_COGs <- ma_r2_3_COGs %>% 
+  arrange(desc(E2r_E3r_diff))
+
+# SSE using the top i COGs of the ranking
+ma_n_COGs_r2_3 <- nrow(ma_ranked_r2_3_COGs)
+ma_cont_r2_3   <- seq(from = 70, to = ma_n_COGs_r2_3, by = 1)
+
+ma_ranked_r2_3_SSEs <- tibble(NULL)
+for(i in ma_cont_r2_3){
+  ma_e3_pred_r2_3 <- subsetQP(ma_GPSC_VT_allCOG_E3_m, ma_e1,
+                                 ma_ranked_r2_3_COGs$gene[1:i])
+  ma_ranked_r2_3_SSEs <- ma_ranked_r2_3_SSEs %>% 
+    bind_rows(tibble(n = i, 
+        SSE = round(sum((ma_e3_pred_r2_3 - ma_e3_obs_bigGPSCs$SC_obs)^2), 
+                    digits = 4)))
+}
+
+# best solution: number of top COGs with the lowest SSE
+ma_r2_3_best_nCOGs_idx <- ma_ranked_r2_3_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+
+ma_r2_3_best_solution_COGs <- ma_ranked_r2_3_COGs %>% 
+  slice_head(n = ma_r2_3_best_nCOGs_idx) %>% pull(gene)
+
+# QP with the best COG set
+ma_e3_pred_SCs_best_r2_3_results <- ma_e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(ma_GPSC_VT_allCOG_E3_m, ma_e1,
+                            ma_r2_3_best_solution_COGs))
+
+write_csv(tibble(COG=ma_r2_3_best_solution_COGs), "MA_r2_3_best_solution.csv")
+
+```
+
+## 5.3 Reduced COGs: Resilience impact to E2 and impact to E3
+```{r}
+ma_resilience_residuals <- ma_COGfreq_logit %>% 
+  mutate(E2_vs_E1NVT = abs(E1_observed - E1_NVT_only) - 
+           abs(E1_observed - E2_observed),
+         E3_vs_E1NVT = abs(E1_observed - E1_NVT_only) - 
+           abs(E1_observed - E3_observed)) %>% 
+  select(gene, E2_vs_E1NVT, E3_vs_E1NVT)
+
+ma_ranked_ri_2_COGs <- ma_resilience_residuals %>% arrange(desc(E2_vs_E1NVT))
+ma_ranked_ri_3_COGs <- ma_resilience_residuals %>% arrange(desc(E3_vs_E1NVT))
+
+ma_n_COGs_resil <- nrow(ma_resilience_residuals)
+ma_cont_resil   <- seq(from = 70, to = ma_n_COGs_resil, by = 1)
+ma_ranked_ri_3_SSEs <- tibble(NULL)
+ma_ranked_ri_2_SSEs <- tibble(NULL)
+for(i in ma_cont_resil){
+  
+  ma_e3_pred_E2 <- subsetQP(ma_GPSC_VT_allCOG_E3_m, ma_e1,
+                         ma_ranked_ri_2_COGs$gene[1:i])
+  ma_e3_pred_E3 <- subsetQP(ma_GPSC_VT_allCOG_E3_m, ma_e1, 
+                         ma_ranked_ri_3_COGs$gene[1:i])
+  
+  ma_ranked_ri_3_SSEs <- ma_ranked_ri_3_SSEs %>% 
+    bind_rows(tibble(n = i, 
+        SSE = round(sum((ma_e3_pred_E3 - ma_e3_obs_bigGPSCs$SC_obs)^2), 
+                    digits = 4)))
+  ma_ranked_ri_2_SSEs <- ma_ranked_ri_2_SSEs %>% 
+    bind_rows(tibble(n = i, 
+        SSE = round(sum((ma_e3_pred_E2 - ma_e3_obs_bigGPSCs$SC_obs)^2), 
+                    digits = 4)))
+}
+
+# best solutions: number of top COGs with the lowest SSE
+ma_E2_best_nCOGs_idx <- ma_ranked_ri_2_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+ma_E3_best_nCOGs_idx <- ma_ranked_ri_3_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+
+ma_E2_best_solution_COGs <- ma_ranked_ri_2_COGs %>% 
+  slice_head(n = ma_E2_best_nCOGs_idx) %>% pull(gene)
+ma_E3_best_solution_COGs <- ma_ranked_ri_3_COGs %>% 
+  slice_head(n = ma_E3_best_nCOGs_idx) %>% pull(gene)
+
+# QP with the best COG sets
+ma_e3_pred_SCs_bestE2resil_results <- ma_e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(ma_GPSC_VT_allCOG_E3_m, 
+                            ma_e1, ma_E2_best_solution_COGs))
+ma_e3_pred_SCs_bestE3resil_results <- ma_e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(ma_GPSC_VT_allCOG_E3_m, 
+                            ma_e1, ma_E3_best_solution_COGs))
+
+write_csv(tibble(COG=ma_E2_best_solution_COGs), "MA_ri_2_best_solution.csv")
+write_csv(tibble(COG=ma_E3_best_solution_COGs), "MA_ri_3_best_solution.csv")
+```
+
+## 5.4 Bootstrapping
+
+```{r}
+ma_cont_boot <- seq(from = 70, to = nrow(ma_e1), by = 1)
+
+ma_bootstrap_by1 <- bootstrap_SSE(ma_GPSC_VT_allCOG_E3_m, ma_e1,
+                                  ma_e3_obs_bigGPSCs$SC_obs, ma_cont_boot)
+```
+
+## 5.5 Plots
+
+```{r}
+ma_SSEs <- ma_bootstrap_by1 %>%
+  left_join(ma_ranked_r2_3_SSEs %>% 
+              rename(ranked_r2_3_SSE = SSE), by = "n") %>% 
+  left_join(ma_ranked_ri_2_SSEs %>% 
+              rename(ranked_ri_2_SSE = SSE), by = "n") %>%
+  left_join(ma_ranked_ri_3_SSEs %>% 
+              rename(ranked_ri_3_SSE = SSE), by = "n") 
+
+ma_figureA <- plotSSE(ma_SSEs, "Ranking scenarios: Massachusetts (MA)",
+                  estimates = c(ranked_r2_3_SSE = "R[2 %->% 3]",
+                      ranked_ri_2_SSE = "R[i %->% 2]",
+                      ranked_ri_3_SSE = "R[i %->% 3]"))
+
+ma_figureB <- plotPred(ma_e3_obs_bigGPSCs, "All COGs")
+
+ma_figureC <- plotPred(ma_e3_pred_SCs_best_r2_3_results, 
+                       bquote(bold(R)[2 %->% 3] ~ 
+                          bold(.(paste("COGs: top", ma_r2_3_best_nCOGs_idx)))))
+
+ma_figureD <- plotPred(ma_e3_pred_SCs_bestE2resil_results, 
+                       bquote(bold(R)[i %->% 2] ~ 
+                          bold(.(paste("COGs: top", ma_E2_best_nCOGs_idx)))))
+
+ma_figureE <- plotPred(ma_e3_pred_SCs_bestE3resil_results, 
+                       bquote(bold(R)[i %->% 3] ~ 
+                          bold(.(paste("COGs: top", ma_E3_best_nCOGs_idx)))),
+                       legend = "yes")
+
+ma_figureAB <- plot_grid(ma_figureA, ma_figureB, nrow = 1, 
+                         rel_widths = c(2,1), labels = "AUTO", 
+                         label_x = c(0.025, 0.05))
+ma_figureCE <- plot_grid(ma_figureC, ma_figureD, ma_figureE, 
+                         nrow = 1, labels = c("C","D","E"), label_x = 0.05)
+
+ma_figure <- plot_grid(ma_figureA, ma_figureB, ma_figureC, ma_figureD,
+                  ma_figureE, nrow = 1, rel_widths = c(1.35,1,1,1,1),
+                  labels = LETTERS[6:10], 
+                  label_x = c(0.025, 0.05, 0.05, 0.05, 0.05))
+
+figWithinPop <- plot_grid(sw_figure, NA, ma_figure, nrow = 3, 
+                          rel_heights = c(1,0.1,1))
+
+ggsave("Fig2_WithinPop.png", figWithinPop, width = 0.95*18, height = 0.95*7)
+
+ma_best_SSEs <- ma_SSEs %>% pivot_longer(starts_with("ranked_"), 
+               names_to = "ranking", values_to = "SSE") %>%
+  mutate(ranking = recode(ranking, ranked_r2_3_SSE = "r2_3",
+                          ranked_ri_2_SSE  = "ri_2",
+                          ranked_ri_3_SSE  = "ri_3")) %>%
+  group_by(ranking) %>% slice_min(SSE, n = 1, with_ties = FALSE) %>%
+  ungroup() %>% arrange(SSE) %>% select(ranking, n, SSE, SSE025, SSE50, SSE975)
+ma_best_SSEs
+
+#### Number of runs with SSE below the 2.5-97.5 CI #### 
+
+bind_rows(below_null(sw_SSEs, "Southwest US"),
+          below_null(ma_SSEs, "Massachusetts"))
+
+#### SI plot residuals #### 
+
+estimates_long <- bind_rows(
+  full_join(sw_r2_3_COGs, sw_resilience_residuals, by = "gene") %>% 
+    mutate(Pop = "Southwest US"),
+  full_join(ma_r2_3_COGs, ma_resilience_residuals, by = "gene") %>% 
+    mutate(Pop = "Massachusetts")) %>%
+  pivot_longer(c(E2r_E3r_diff, E2_vs_E1NVT, E3_vs_E1NVT),
+               names_to = "Estimate", values_to = "resilience") %>%
+  mutate(Estimate = factor(recode(Estimate,
+                     E2r_E3r_diff = "R[2 %->% 3]",
+                     E2_vs_E1NVT  = "R[i %->% 2]",
+                     E3_vs_E1NVT  = "R[i %->% 3]"),
+                   levels = c("R[2 %->% 3]", "R[i %->% 2]", "R[i %->% 3]")),
+         Pop = factor(Pop, levels = c("Southwest US", "Massachusetts")))
+
+plotResilience <- ggplot(estimates_long, 
+  aes(x = resilience, fill = Estimate)) +
+  geom_histogram(bins = 60, position = "identity", 
+                 alpha = 0.4, colour = NA) +
+  geom_vline(xintercept = 0, linetype = 3, linewidth = 0.4) +
+  facet_wrap(~ Pop, scales = "free") +
+  scale_fill_manual(values = c("R[2 %->% 3]" = "#44AA99",
+                               "R[i %->% 2]" = "coral3",
+                               "R[i %->% 3]" = "deeppink4"),
+                    labels = parse(text = levels(estimates_long$Estimate))) +
+  labs(x = "Resilience value", y = "Number of COGs") +
+  theme_classic() + 
+  theme(legend.position = "inside",
+        legend.position.inside = c(0.95, 0.9),
+        strip.background = element_blank(),
+        strip.text = element_text(size = 10),
+        legend.title = element_blank(),
+        legend.text = element_text(size = 7),
+        legend.key.width = unit(0.6, "cm"),
+        legend.key.height = unit(0.3, "cm"))
+
+plotResilience
+
+ggsave("FigS3_Resilience_sw_ma.png", plotResilience, width = 8, height = 2.5)
+```
+
+# 6. Cross-population predictions E1
+Southwest resilience rankings, and southwest E1 (`sw_e1`) predicts MA E1 GPSC frequencies.  
+MA resilience rankings, and MA E1 (`ma_e1`) predicts Southwest E1 GPSC frequencies.
+
+
+## 6.1 SSE using the top i COGs of each ranking
+```{r}
+# Southwest rankings and e1 predicting MA E1
+cont_sw2ma <- seq(from = 70, to = nrow(sw_e1), by = 1)
+cont_ma2sw <- seq(from = 70, to = nrow(ma_e1), by = 1)
+
+sw2maE1_r2_3_SSEs <- tibble(NULL)
+sw2maE1_E2resilience_SSEs <- tibble(NULL)
+sw2maE1_E3resilience_SSEs <- tibble(NULL)
+
+for(i in cont_sw2ma){
+  sw2maE1_pred_r2_3 <- subsetQP(ma_GPSC_VT_allCOG_E1_m, sw_e1,
+                                    ranked_r2_3_COGs$gene[1:i])
+  sw2maE1_pred_E2 <- subsetQP(ma_GPSC_VT_allCOG_E1_m, sw_e1,
+                               ranked_ri_2_COGs$gene[1:i])
+  sw2maE1_pred_E3 <- subsetQP(ma_GPSC_VT_allCOG_E1_m, sw_e1,
+                               ranked_ri_3_COGs$gene[1:i])
+
+  sw2maE1_r2_3_SSEs <- sw2maE1_r2_3_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((sw2maE1_pred_r2_3 -
+              ma_e1_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+  sw2maE1_E2resilience_SSEs <- sw2maE1_E2resilience_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((sw2maE1_pred_E2 -
+              ma_e1_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+  sw2maE1_E3resilience_SSEs <- sw2maE1_E3resilience_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((sw2maE1_pred_E3 -
+              ma_e1_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+}
+
+# MA rankings and e1 predicting Southwest E1
+ma2swE1_r2_3_SSEs <- tibble(NULL)
+ma2swE1_E2resilience_SSEs <- tibble(NULL)
+ma2swE1_E3resilience_SSEs <- tibble(NULL)
+
+for(i in cont_ma2sw){
+  ma2swE1_pred_r2_3 <- subsetQP(sw_GPSC_VT_allCOG_E1_m, ma_e1,
+                                    ma_ranked_r2_3_COGs$gene[1:i])
+  ma2swE1_pred_E2 <- subsetQP(sw_GPSC_VT_allCOG_E1_m, ma_e1,
+                               ma_ranked_ri_2_COGs$gene[1:i])
+  ma2swE1_pred_E3 <- subsetQP(sw_GPSC_VT_allCOG_E1_m, ma_e1,
+                               ma_ranked_ri_3_COGs$gene[1:i])
+
+  ma2swE1_r2_3_SSEs <- ma2swE1_r2_3_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((ma2swE1_pred_r2_3 -
+              sw_e1_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+  ma2swE1_E2resilience_SSEs <- ma2swE1_E2resilience_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((ma2swE1_pred_E2 -
+              sw_e1_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+  ma2swE1_E3resilience_SSEs <- ma2swE1_E3resilience_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((ma2swE1_pred_E3 -
+              sw_e1_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+}
+```
+
+
+## 6.2 Best solutions
+
+```{r}
+sw2maE1_r2_3_best_nCOGs_idx <- sw2maE1_r2_3_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+sw2maE1_r2_3_best_solution_COGs <- ranked_r2_3_COGs %>% 
+  slice_head(n = sw2maE1_r2_3_best_nCOGs_idx) %>% pull(gene)
+
+sw2maE1_E2_best_nCOGs_idx <- sw2maE1_E2resilience_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+sw2maE1_E2_best_solution_COGs <- ranked_ri_2_COGs %>% 
+  slice_head(n = sw2maE1_E2_best_nCOGs_idx) %>% pull(gene)
+
+sw2maE1_E3_best_nCOGs_idx <- sw2maE1_E3resilience_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+sw2maE1_E3_best_solution_COGs <- ranked_ri_3_COGs %>% 
+  slice_head(n = sw2maE1_E3_best_nCOGs_idx) %>% pull(gene)
+
+
+sw2maE1_allCOGs_results <- ma_e1_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = QP(ma_GPSC_VT_allCOG_E1_m, sw_e1))
+
+sw2maE1_best_r2_3_results <- ma_e1_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(ma_GPSC_VT_allCOG_E1_m, sw_e1,
+                            sw2maE1_r2_3_best_solution_COGs))
+
+sw2maE1_bestE2resil_results <- ma_e1_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(ma_GPSC_VT_allCOG_E1_m, sw_e1,
+                            sw2maE1_E2_best_solution_COGs))
+
+sw2maE1_bestE3resil_results <- ma_e1_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(ma_GPSC_VT_allCOG_E1_m, sw_e1,
+                            sw2maE1_E3_best_solution_COGs))
+
+write_csv(tibble(COG=sw2maE1_r2_3_best_solution_COGs),
+          "SWtoMAE1_r2_3_best_solution.csv")
+write_csv(tibble(COG=sw2maE1_E2_best_solution_COGs),
+          "SWtoMAE1_ri_2_best_solution.csv")
+write_csv(tibble(COG=sw2maE1_E3_best_solution_COGs),
+          "SWtoMAE1_ri_3_best_solution.csv")
+
+
+##### ####
+ma2swE1_r2_3_best_nCOGs_idx <- ma2swE1_r2_3_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+ma2swE1_r2_3_best_solution_COGs <- ma_ranked_r2_3_COGs %>% 
+  slice_head(n = ma2swE1_r2_3_best_nCOGs_idx) %>% pull(gene)
+
+ma2swE1_E2_best_nCOGs_idx <- ma2swE1_E2resilience_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+ma2swE1_E2_best_solution_COGs <- ma_ranked_ri_2_COGs %>% 
+  slice_head(n = ma2swE1_E2_best_nCOGs_idx) %>% pull(gene)
+
+ma2swE1_E3_best_nCOGs_idx <- ma2swE1_E3resilience_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+ma2swE1_E3_best_solution_COGs <- ma_ranked_ri_3_COGs %>% 
+  slice_head(n = ma2swE1_E3_best_nCOGs_idx) %>% pull(gene)
+
+
+ma2swE1_allCOGs_results <- sw_e1_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = QP(sw_GPSC_VT_allCOG_E1_m, ma_e1))
+
+ma2swE1_best_r2_3_results <- sw_e1_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(sw_GPSC_VT_allCOG_E1_m, ma_e1,
+                            ma2swE1_r2_3_best_solution_COGs))
+
+ma2swE1_bestE2resil_results <- sw_e1_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(sw_GPSC_VT_allCOG_E1_m, ma_e1,
+                            ma2swE1_E2_best_solution_COGs))
+
+ma2swE1_bestE3resil_results <- sw_e1_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(sw_GPSC_VT_allCOG_E1_m, ma_e1,
+                            ma2swE1_E3_best_solution_COGs))
+
+
+write_csv(tibble(COG=ma2swE1_r2_3_best_solution_COGs),
+          "MAtoSWE1_r2_3_best_solution.csv")
+write_csv(tibble(COG=ma2swE1_E2_best_solution_COGs),
+          "MAtoSWE1_ri_2_best_solution.csv")
+write_csv(tibble(COG=ma2swE1_E3_best_solution_COGs),
+          "MAtoSWE1_ri_3_best_solution.csv")
+```
+
+## 6.3 Bootstrapping
+
+```{r}
+sw2maE1_bootstrap_by1 <- bootstrap_SSE(ma_GPSC_VT_allCOG_E1_m, sw_e1,
+                                       ma_e1_obs_bigGPSCs$SC_obs, cont_sw2ma)
+
+ma2swE1_bootstrap_by1 <- bootstrap_SSE(sw_GPSC_VT_allCOG_E1_m, ma_e1,
+                                       sw_e1_obs_bigGPSCs$SC_obs, cont_ma2sw)
+```
+
+## 6.4 Plots
+
+```{r}
+sw2maE1_SSEs <- sw2maE1_bootstrap_by1 %>%
+  left_join(sw2maE1_r2_3_SSEs %>% 
+              rename(ranked_r2_3_SSE = SSE), by = "n") %>% 
+  left_join(sw2maE1_E2resilience_SSEs %>% 
+              rename(ranked_ri_2_SSE = SSE), by = "n") %>%
+  left_join(sw2maE1_E3resilience_SSEs %>% 
+              rename(ranked_ri_3_SSE = SSE), by = "n")
+
+ma2swE1_SSEs <- ma2swE1_bootstrap_by1 %>%
+  left_join(ma2swE1_r2_3_SSEs %>% 
+              rename(ranked_r2_3_SSE = SSE), by = "n") %>% 
+  left_join(ma2swE1_E2resilience_SSEs %>% 
+              rename(ranked_ri_2_SSE = SSE), by = "n") %>%
+  left_join(ma2swE1_E3resilience_SSEs %>% 
+              rename(ranked_ri_3_SSE = SSE), by = "n") 
+
+
+sw2maE1_figA <- plotSSE(sw2maE1_SSEs, "Ranking scenarios: SW E1 predicting MA E1",
+                  estimates = c(ranked_r2_3_SSE = "R[2 %->% 3]",
+                      ranked_ri_2_SSE = "R[i %->% 2]",
+                      ranked_ri_3_SSE = "R[i %->% 3]"))
+
+sw2maE1_figB <- plotPred(sw2maE1_allCOGs_results, "All COGs", epoch = "E1")
+
+sw2maE1_figC <- plotPred(sw2maE1_best_r2_3_results,
+                         bquote(bold(R[2 %->% 3]) ~ bold(.(paste(
+                           "COGs: top", sw2maE1_r2_3_best_nCOGs_idx)))),
+                         epoch = "E1")
+
+sw2maE1_figD <- plotPred(sw2maE1_bestE2resil_results,
+                         bquote(bold(R[italic(i) %->% 2]) ~ bold(.(paste(
+                           "COGs: top", sw2maE1_E2_best_nCOGs_idx)))),
+                         epoch = "E1")
+
+sw2maE1_figE <- plotPred(sw2maE1_bestE3resil_results,
+                         bquote(bold(R[italic(i) %->% 3]) ~ bold(.(paste(
+                           "COGs: top", sw2maE1_E3_best_nCOGs_idx)))),
+                         legend = "yes", epoch = "E1")
+
+
+ma2swE1_figA <- plotSSE(ma2swE1_SSEs, "Ranking scenarios: MA E1 predicting SW E1",
+                  estimates = c(ranked_r2_3_SSE = "R[2 %->% 3]",
+                      ranked_ri_2_SSE = "R[i %->% 2]",
+                      ranked_ri_3_SSE = "R[i %->% 3]"))
+
+ma2swE1_figB <- plotPred(ma2swE1_allCOGs_results, "All COGs", epoch = "E1")
+
+ma2swE1_figC <- plotPred(ma2swE1_best_r2_3_results,
+                         bquote(bold(R[2 %->% 3]) ~ bold(.(paste(
+                           "COGs: top", ma2swE1_r2_3_best_nCOGs_idx)))),
+                         epoch = "E1")
+
+ma2swE1_figD <- plotPred(ma2swE1_bestE2resil_results,
+                         bquote(bold(R[italic(i) %->% 2]) ~ bold(.(paste(
+                           "COGs: top", ma2swE1_E2_best_nCOGs_idx)))),
+                         epoch = "E1")
+
+ma2swE1_figE <- plotPred(ma2swE1_bestE3resil_results,
+                         bquote(bold(R[italic(i) %->% 3]) ~ bold(.(paste(
+                           "COGs: top", ma2swE1_E3_best_nCOGs_idx)))),
+                         legend = "yes", epoch = "E1")
+
+sw2maE1_fig <- plot_grid(sw2maE1_figA, sw2maE1_figB, sw2maE1_figC, sw2maE1_figD,
+                            sw2maE1_figE, nrow = 1, rel_widths = c(1.35,1,1,1,1),
+                            labels = "AUTO", label_x = c(0.025, 0.05, 0.05, 0.05, 0.05))
+
+ma2swE1_fig <- plot_grid(ma2swE1_figA, ma2swE1_figB, ma2swE1_figC, ma2swE1_figD,
+                            ma2swE1_figE, nrow = 1, rel_widths = c(1.35,1,1,1,1),
+                            labels = LETTERS[6:10],
+                            label_x = c(0.025, 0.05, 0.05, 0.05, 0.05))
+
+figCrossPopE1 <- plot_grid(sw2maE1_fig, NULL, ma2swE1_fig, nrow = 3,
+                           rel_heights = c(1,0.1,1))
+
+ggsave("FigS4_CrossPopE1.png", figCrossPopE1, width = 0.95*18, height = 0.95*7)
+
+
+##########
+
+
+sw2maE1_best_SSEs <- bind_rows(r2_3 = sw2maE1_r2_3_SSEs,
+                ri_2 = sw2maE1_E2resilience_SSEs,
+                ri_3 = sw2maE1_E3resilience_SSEs,.id = "ranking") %>%
+      left_join(sw2maE1_bootstrap_by1, by = "n") %>%
+      group_by(ranking) %>% slice_min(SSE, n = 1, with_ties = FALSE) %>%
+      ungroup() %>% arrange(SSE) %>% 
+      select(ranking, n, SSE, SSE025, SSE50, SSE975)
+sw2maE1_best_SSEs
+
+ma2swE1_best_SSEs <- bind_rows(r2_3 = ma2swE1_r2_3_SSEs,
+                  ri_2 = ma2swE1_E2resilience_SSEs,
+                  ri_3 = ma2swE1_E3resilience_SSEs, .id = "ranking") %>%
+      left_join(ma2swE1_bootstrap_by1, by = "n") %>%
+      group_by(ranking) %>% slice_min(SSE, n = 1, with_ties = FALSE) %>%
+      ungroup() %>% arrange(SSE) %>% 
+      select(ranking, n, SSE, SSE025, SSE50, SSE975)
+ma2swE1_best_SSEs
+
+```
+
+
+# 7. Cross-population predictions E3
+
+Southwest resilience rankings, and southwest E1 (`sw_e1`) predicts MA E3 GPSC frequencies.  
+MA resilience rankings, and MA E1 (`ma_e1`) predicts Southwest E3 GPSC frequencies.
+
+
+## 7.1 SSE using the top i COGs of each ranking
+
+```{r}
+# Southwest rankings and e1 predicting MA
+sw2ma_r2_3_SSEs <- tibble(NULL)
+sw2ma_E2resilience_SSEs <- tibble(NULL)
+sw2ma_E3resilience_SSEs <- tibble(NULL)
+
+for(i in cont_sw2ma){
+  sw2ma_pred_r2_3 <- subsetQP(ma_GPSC_VT_allCOG_E3_m, sw_e1,
+                                  ranked_r2_3_COGs$gene[1:i])
+  sw2ma_pred_E2 <- subsetQP(ma_GPSC_VT_allCOG_E3_m, sw_e1,
+                             ranked_ri_2_COGs$gene[1:i])
+  sw2ma_pred_E3 <- subsetQP(ma_GPSC_VT_allCOG_E3_m, sw_e1,
+                             ranked_ri_3_COGs$gene[1:i])
+
+  sw2ma_r2_3_SSEs <- sw2ma_r2_3_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((sw2ma_pred_r2_3 -
+              ma_e3_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+  sw2ma_E2resilience_SSEs <- sw2ma_E2resilience_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((sw2ma_pred_E2 -
+              ma_e3_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+  sw2ma_E3resilience_SSEs <- sw2ma_E3resilience_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((sw2ma_pred_E3 -
+              ma_e3_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+}
+
+# MA rankings and e1 predicting Southwest
+ma2sw_r2_3_SSEs <- tibble(NULL)
+ma2sw_E2resilience_SSEs <- tibble(NULL)
+ma2sw_E3resilience_SSEs <- tibble(NULL)
+
+for(i in cont_ma2sw){
+  ma2sw_pred_r2_3 <- subsetQP(sw_GPSC_VT_allCOG_E3_m, ma_e1,
+                                  ma_ranked_r2_3_COGs$gene[1:i])
+  ma2sw_pred_E2 <- subsetQP(sw_GPSC_VT_allCOG_E3_m, ma_e1,
+                             ma_ranked_ri_2_COGs$gene[1:i])
+  ma2sw_pred_E3 <- subsetQP(sw_GPSC_VT_allCOG_E3_m, ma_e1,
+                             ma_ranked_ri_3_COGs$gene[1:i])
+
+  ma2sw_r2_3_SSEs <- ma2sw_r2_3_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((ma2sw_pred_r2_3 -
+              e3_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+  ma2sw_E2resilience_SSEs <- ma2sw_E2resilience_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((ma2sw_pred_E2 -
+              e3_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+  ma2sw_E3resilience_SSEs <- ma2sw_E3resilience_SSEs %>% 
+    bind_rows(tibble(n = i, SSE = round(sum((ma2sw_pred_E3 -
+              e3_obs_bigGPSCs$SC_obs)^2), digits = 4)))
+}
+```
+
+
+## 7.2 Best solutions
+
+```{r}
+sw2ma_r2_3_best_nCOGs_idx <- sw2ma_r2_3_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+sw2ma_r2_3_best_solution_COGs <- ranked_r2_3_COGs %>% 
+  slice_head(n = sw2ma_r2_3_best_nCOGs_idx) %>% pull(gene)
+
+sw2ma_E2_best_nCOGs_idx <- sw2ma_E2resilience_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+sw2ma_E2_best_solution_COGs <- ranked_ri_2_COGs %>% 
+  slice_head(n = sw2ma_E2_best_nCOGs_idx) %>% pull(gene)
+
+sw2ma_E3_best_nCOGs_idx <- sw2ma_E3resilience_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+sw2ma_E3_best_solution_COGs <- ranked_ri_3_COGs %>% 
+  slice_head(n = sw2ma_E3_best_nCOGs_idx) %>% pull(gene)
+
+
+sw2ma_allCOGs_results <- ma_e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = QP(ma_GPSC_VT_allCOG_E3_m, sw_e1))
+
+sw2ma_best_r2_3_results <- ma_e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(ma_GPSC_VT_allCOG_E3_m, sw_e1, sw2ma_r2_3_best_solution_COGs))
+
+sw2ma_bestE2resil_results <- ma_e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(ma_GPSC_VT_allCOG_E3_m, sw_e1,
+                            sw2ma_E2_best_solution_COGs))
+
+sw2ma_bestE3resil_results <- ma_e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(ma_GPSC_VT_allCOG_E3_m, sw_e1,
+                            sw2ma_E3_best_solution_COGs))
+
+write_csv(tibble(COG=sw2ma_r2_3_best_solution_COGs),
+          "SWtoMAE3_r2_3_best_solution.csv")
+write_csv(tibble(COG=sw2ma_E2_best_solution_COGs),
+          "SWtoMAE3_ri_2_best_solution.csv")
+write_csv(tibble(COG=sw2ma_E3_best_solution_COGs),
+          "SWtoMAE3_ri_3_best_solution.csv")
+
+
+#### ####
+ma2sw_r2_3_best_nCOGs_idx <- ma2sw_r2_3_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+ma2sw_r2_3_best_solution_COGs <- ma_ranked_r2_3_COGs %>% 
+  slice_head(n = ma2sw_r2_3_best_nCOGs_idx) %>% pull(gene)
+
+ma2sw_E2_best_nCOGs_idx <- ma2sw_E2resilience_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+ma2sw_E2_best_solution_COGs <- ma_ranked_ri_2_COGs %>% 
+  slice_head(n = ma2sw_E2_best_nCOGs_idx) %>% pull(gene)
+
+ma2sw_E3_best_nCOGs_idx <- ma2sw_E3resilience_SSEs %>% 
+  slice_min(SSE, n = 1, with_ties = FALSE) %>% pull(n)
+ma2sw_E3_best_solution_COGs <- ma_ranked_ri_3_COGs %>% 
+  slice_head(n = ma2sw_E3_best_nCOGs_idx) %>% pull(gene)
+
+
+ma2sw_allCOGs_results <- e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = QP(sw_GPSC_VT_allCOG_E3_m, ma_e1))
+
+ma2sw_best_r2_3_results <- e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(sw_GPSC_VT_allCOG_E3_m, ma_e1,
+                            ma2sw_r2_3_best_solution_COGs))
+
+ma2sw_bestE2resil_results <- e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(sw_GPSC_VT_allCOG_E3_m, ma_e1,
+                            ma2sw_E2_best_solution_COGs))
+
+ma2sw_bestE3resil_results <- e3_obs_bigGPSCs %>% 
+  select(GPSC, vaccine, SC_obs) %>% 
+  mutate(SC_pred = subsetQP(sw_GPSC_VT_allCOG_E3_m, ma_e1,
+                            ma2sw_E3_best_solution_COGs))
+
+write_csv(tibble(COG=ma2sw_r2_3_best_solution_COGs),
+          "MAtoSWE3_r2_3_best_solution.csv")
+write_csv(tibble(COG=ma2sw_E2_best_solution_COGs),
+          "MAtoSWE3_ri_2_best_solution.csv")
+write_csv(tibble(COG=ma2sw_E3_best_solution_COGs),
+          "MAtoSWE3_ri_3_best_solution.csv")
+```
+
+## 7.3 Bootstrapping
+
+```{r}
+# Southwest e1, MA matrix, MA observed
+sw2ma_bootstrap_by1 <- bootstrap_SSE(ma_GPSC_VT_allCOG_E3_m, sw_e1,
+                                     ma_e3_obs_bigGPSCs$SC_obs, cont_sw2ma)
+
+# MA e1, Southwest matrix, Southwest observed
+ma2sw_bootstrap_by1 <- bootstrap_SSE(sw_GPSC_VT_allCOG_E3_m, ma_e1,
+                                     e3_obs_bigGPSCs$SC_obs, cont_ma2sw)
+```
+
+## 7.4 Plots
+
+```{r}
+sw2ma_SSEs <- sw2ma_bootstrap_by1 %>%
+  left_join(sw2ma_r2_3_SSEs %>% 
+              rename(ranked_r2_3_SSE = SSE), by = "n") %>% 
+  left_join(sw2ma_E2resilience_SSEs %>% 
+              rename(ranked_ri_2_SSE = SSE), by = "n") %>%
+  left_join(sw2ma_E3resilience_SSEs %>% 
+              rename(ranked_ri_3_SSE = SSE), by = "n")
+
+ma2sw_SSEs <- ma2sw_bootstrap_by1 %>%
+  left_join(ma2sw_r2_3_SSEs %>% 
+              rename(ranked_r2_3_SSE = SSE), by = "n") %>% 
+  left_join(ma2sw_E2resilience_SSEs %>% 
+              rename(ranked_ri_2_SSE = SSE), by = "n") %>%
+  left_join(ma2sw_E3resilience_SSEs %>% 
+              rename(ranked_ri_3_SSE = SSE), by = "n") 
+
+sw2ma_figA <- plotSSE(sw2ma_SSEs, "Ranking scenarios: SW E1 predicting MA E3",
+                  estimates = c(ranked_r2_3_SSE = "R[2 %->% 3]",
+                      ranked_ri_2_SSE = "R[i %->% 2]",
+                      ranked_ri_3_SSE = "R[i %->% 3]"))
+
+sw2ma_figB <- plotPred(sw2ma_allCOGs_results, "All COGs")
+
+sw2ma_figC <- plotPred(sw2ma_best_r2_3_results, 
+                        bquote(bold(R[2 %->% 3]) ~ 
+                           bold(.(paste("COGs: top", sw2ma_r2_3_best_nCOGs_idx)))))
+
+sw2ma_figD <- plotPred(sw2ma_bestE2resil_results, 
+                        bquote(bold(R[italic(i) %->% 2]) ~ 
+                           bold(.(paste("COGs: top", sw2ma_E2_best_nCOGs_idx)))))
+
+sw2ma_figE <- plotPred(sw2ma_bestE3resil_results, 
+                        bquote(bold(R[italic(i) %->% 3]) ~ 
+                           bold(.(paste("COGs: top", sw2ma_E3_best_nCOGs_idx)))),
+                        legend = "yes")
+
+sw2ma_figAB <- plot_grid(sw2ma_figA, sw2ma_figB, nrow = 1, rel_widths = c(2,1), 
+                         labels = "AUTO", label_x = c(0.025, 0.05))
+sw2ma_figCE <- plot_grid(sw2ma_figC, sw2ma_figD, sw2ma_figE, nrow = 1, 
+                         labels = c("C","D","E"), label_x = 0.05)
+sw2ma_fig <- plot_grid(sw2ma_figA, sw2ma_figB, sw2ma_figC, sw2ma_figD,
+                          sw2ma_figE, nrow = 1, rel_widths = c(1.35,1,1,1,1),
+                          labels = "AUTO", label_x = c(0.025, 0.05, 0.05, 
+                                                       0.05, 0.05))
+#################
+
+ma2sw_figA <- plotSSE(ma2sw_SSEs, "Ranking scenarios: MA E1 predicting SW E3",
+                  estimates = c(ranked_r2_3_SSE = "R[2 %->% 3]",
+                      ranked_ri_2_SSE = "R[i %->% 2]",
+                      ranked_ri_3_SSE = "R[i %->% 3]"))
+
+ma2sw_figB <- plotPred(ma2sw_allCOGs_results, "All COGs")
+
+ma2sw_figC <- plotPred(ma2sw_best_r2_3_results,
+                       bquote(bold(R[2 %->% 3]) ~ 
+                          bold(.(paste("COGs: top", ma2sw_r2_3_best_nCOGs_idx)))))
+
+ma2sw_figD <- plotPred(ma2sw_bestE2resil_results,
+                       bquote(bold(R[italic(i) %->% 2]) ~ 
+                          bold(.(paste("COGs: top", ma2sw_E2_best_nCOGs_idx)))))
+
+ma2sw_figE <- plotPred(ma2sw_bestE3resil_results,
+                       bquote(bold(R[italic(i) %->% 3]) ~ 
+                          bold(.(paste("COGs: top", ma2sw_E3_best_nCOGs_idx)))),
+                       legend = "yes")
+
+ma2sw_figAB <- plot_grid(ma2sw_figA, ma2sw_figB, nrow = 1, rel_widths = c(2,1),
+                         labels = "AUTO", label_x = c(0.025, 0.05))
+
+ma2sw_figCE <- plot_grid(ma2sw_figC, ma2sw_figD, ma2sw_figE, nrow = 1,
+                         labels = c("C","D","E"), label_x = 0.05)
+
+ma2sw_fig <- plot_grid(ma2sw_figA, ma2sw_figB, ma2sw_figC, ma2sw_figD,
+                          ma2sw_figE, nrow = 1, rel_widths = c(1.35,1,1,1,1),
+                          labels = LETTERS[6:10],
+                          label_x = c(0.025, 0.05, 0.05, 0.05, 0.05))
+
+figCrossPopE3 <- plot_grid(sw2ma_fig, NULL, ma2sw_fig, nrow = 3,
+                           rel_heights = c(1,0.1,1))
+
+ggsave("Fig3_CrossPopE3.png", figCrossPopE3, width = 0.955*18, height = 0.95*7)
+```
+
+## 7.5 Permutation: shared COGs
+
+```{r}
+# subset size that minimised the SSE
+n_sw <- sw2ma_SSEs %>% slice_min(ranked_ri_2_SSE, 
+                                with_ties = FALSE) %>% pull(n)
+n_ma <- ma2sw_SSEs %>% slice_min(ranked_ri_3_SSE, 
+                                with_ties = FALSE) %>% pull(n)
+
+sw_rank_shared <- ranked_ri_2_COGs %>% slice_head(n = n_sw) %>% 
+  filter(gene %in% shared_cogs) %>% pull(gene)
+
+ma_rank_shared <- ma_ranked_ri_3_COGs %>% slice_head(n = n_ma) %>%
+  filter(gene %in% shared_cogs) %>% pull(gene)
+
+shared_best_COGs <- intersect(sw_rank_shared, ma_rank_shared)
+
+null_shared <- null_overlap(set = shared_cogs, n1 = length(sw_rank_shared),
+                            n2 = length(ma_rank_shared))
+
+observed_intersect <- length(shared_best_COGs)
+p_val <- (sum(null_shared >= observed_intersect) + 1) / (length(null_shared) + 1)
+
+null_qt <- quantile(null_shared, c(0.025, 0.50, 0.975))
+
+write_csv(tibble(COG=shared_best_COGs), "Cross_pop_shared_best_COGs.csv")
+
+```
+
+
+#8. Tables
+
+```{r}
+
+#### Table S1 ####
+tableS1 <- bind_rows(
+  southwest_pan_acc %>% mutate(population = "Southwest US"),
+  mass_pan_acc %>% mutate(population = "Massachusetts")) %>%
+  filter(!is.na(epoch)) %>% group_by(population, epoch) %>%
+  summarise(sampling_years = paste(sort(unique(year)), 
+            collapse = ", "), total = n(), VT = sum(PCV7 == "VT"), 
+            NVT = sum(PCV7 == "NVT"), .groups = "drop") %>%
+  arrange(desc(population), epoch)
+
+
+#### Table S2 #### 
+scenario_order <- c("r2_3", "ri_2", "ri_3")
+
+tableS2 <- bind_rows(
+  sw_best_SSEs %>% mutate(population = "Southwest US",
+      SSE_allCOGs = round(sum((e3_obs_bigGPSCs$SC_pred -
+              e3_obs_bigGPSCs$SC_obs)^2), 4)),
+  ma_best_SSEs %>% mutate(population = "Massachusetts", 
+      SSE_allCOGs = round(sum((ma_e3_obs_bigGPSCs$SC_pred -
+              ma_e3_obs_bigGPSCs$SC_obs)^2), 4))) %>%
+  mutate(population = factor(population, 
+              levels = c("Southwest US", "Massachusetts")),
+         ranking = factor(ranking, levels = scenario_order),
+         Scenario = paste0(population, ", ", as.character(ranking))) %>%
+  arrange(population, ranking) %>%
+  mutate(across(c(SSE, SSE025, SSE975, SSE_allCOGs), ~ round(.x, 4))) %>%
+  select(Scenario, `Subset size` = n, SSE, `Null 2.5th`  = SSE025,
+         `Null 97.5th` = SSE975, `All COGs SSE` = SSE_allCOGs)
+
+
+#### S3 #####
+tableS3 <- bind_rows( sw2ma_SSEs %>% select(n, SSE025, SSE975, ranked_r2_3_SSE,
+            ranked_ri_2_SSE, ranked_ri_3_SSE) %>% 
+              pivot_longer(starts_with("ranked_"), names_to = "scenario", 
+                             values_to = "SSE") %>% group_by(scenario) %>%
+              slice_min(SSE, with_ties = FALSE) %>% ungroup() %>% 
+              mutate(direction = "SW to MA", allCOGs =
+                       round(sum((sw2ma_allCOGs_results$SC_pred - 
+                                    sw2ma_allCOGs_results$SC_obs)^2), 4)),
+            ma2sw_SSEs %>% select(n, SSE025, SSE975, ranked_r2_3_SSE,
+                                  ranked_ri_2_SSE, ranked_ri_3_SSE) %>% 
+              pivot_longer(starts_with("ranked_"), names_to = "scenario", 
+                           values_to = "SSE") %>% group_by(scenario) %>% 
+              slice_min(SSE, with_ties = FALSE) %>% ungroup() %>% 
+              mutate(direction = "MA to SW", allCOGs = 
+                       round(sum((ma2sw_allCOGs_results$SC_pred - 
+                                    ma2sw_allCOGs_results$SC_obs)^2), 4))) %>%
+  select(direction, scenario, n, SSE, SSE025, SSE975, allCOGs)
+
+
+#### S4 #####
+tableS4 <- tibble(observed = observed_intersect, null025 = unname(null_qt[1]),
+                  null50 = unname(null_qt[2]), null975 = unname(null_qt[3]),
+                  p = p_val)
+```
+
+
