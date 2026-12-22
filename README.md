@@ -20,6 +20,8 @@ The matrix contains the 1,603 accessory COGs that were present at 5-95% frequenc
 
 data: [`data/acc_pres_abs_MMN_1603.csv`](data/acc_pres_abs_MMN_1603.csv). One row per isolate. The first five columns are metadata (`Dataset`, `Accession`, `serotype`, `year`, `GPSC`). The remaining 1,603 columns are COGs (1 = present, 0 = absent). In the `Dataset` column, the Southwest US is labelled `Navajo` and Massachusetts is labelled `MA`. Maela isolates are included only because they were used to define the COG set and are not analyzed further.
 
+Representative sequences for each of the 1,603 accessory COGs can be found at [acc_gene_seqs_1603.fasta](data/acc_gene_seqs_1603.fasta). These were used as the input to EggNOG mapper to functionally annotate.
+
 ## Overview of the analysis
 
 Epochs are defined by sampling year. Southwest US: E1 1998-2001, E2 2006-2008, E3 2010-2012. Massachusetts: E1 2001, E2 2007-2009, E3 2011. Isolates are classified as vaccine type (VT) when their serotype is in PCV7 (4, 6A, 6B, 6E, 9V, 14, 18C, 19F, 23F). COGs with a pre-vaccine (E1) frequency between 5% and 95% that are neither absent from nor fixed in E1 non-vaccine-type isolates in both populations are analyzed, leaving 1,412 COGs.
