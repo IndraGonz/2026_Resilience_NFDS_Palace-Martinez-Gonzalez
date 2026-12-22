@@ -68,7 +68,7 @@ code: Rmd sections "2. COG frequencies" and "3. GPSCs".
 
 ![Figure S2](figures/FigS2_LD_crosspop.png)
 
-code: [`code/SuppFigS2_LD_analysis.ipynb`](code/SuppFigS2_LD_analysis.ipynb). It requires Python with `pandas`, `numpy`, `matplotlib` and `scipy`. [Python version: X.X]
+code: [`code/SuppFigS2_LD_analysis.ipynb`](code/SuppFigS2_LD_analysis.ipynb). It requires Python with `pandas`, `numpy`, `matplotlib` and `scipy`.
 
 data: Input is `data/acc_pres_abs_MMN_1603.csv`. The notebook saves the figure and a summary table of the statistics.
 
