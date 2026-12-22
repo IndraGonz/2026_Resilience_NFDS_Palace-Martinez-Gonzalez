@@ -30,8 +30,6 @@ All R analyses are in a single R Markdown file, [`code/NFDS_resilience_Dec2026.R
 
 Three resilience estimates are calculated for each COG in each population, named `r2_3` (R<sub>2→3</sub>), `ri_2` (R<sub>i→2</sub>) and `ri_3` (R<sub>i→3</sub>) in the output files.
 
-[Placeholder, to be updated]
-
 ![Figure 1](figures/Fig1_ConceptualResilience.png)
 
 figure: [`figures/Fig1_ConceptualResilience.png`](figures/Fig1_ConceptualResilience.png). This is a conceptual diagram and has no associated code.
