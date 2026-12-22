@@ -24,7 +24,7 @@ data: [`data/acc_pres_abs_MMN_1603.csv`](data/acc_pres_abs_MMN_1603.csv). One ro
 
 Epochs are defined by sampling year. Southwest US: E1 1998-2001, E2 2006-2008, E3 2010-2012. Massachusetts: E1 2001, E2 2007-2009, E3 2011. Isolates are classified as vaccine type (VT) when their serotype is in PCV7 (4, 6A, 6B, 6E, 9V, 14, 18C, 19F, 23F). COGs with a pre-vaccine (E1) frequency between 5% and 95% that are neither absent from nor fixed in E1 non-vaccine-type isolates in both populations are analyzed, leaving 1,412 COGs.
 
-All R analyses are in a single R Markdown file, [`code/NFDS_resilience_Dec2026.Rmd`](code/NFDS_resilience_Dec2026.Rmd). It requires the R packages `tidyverse`, `quadprog` and `cowplot`. [R version: X.X.X] The sections referred to below are the numbered headings in that file.
+All R analyses are in a single R Markdown file, [`code/NFDS_resilience_Dec2026.Rmd`](code/NFDS_resilience_Dec2026.Rmd). It requires the R packages `tidyverse`, `quadprog` and `cowplot`. The sections referred to below are the numbered headings in that file.
 
 ## Conceptual diagram of the resilience estimates (Figure 1)
 
